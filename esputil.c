@@ -79,8 +79,11 @@ struct chip {
 #define CHIP_ID_ESP32_S3_BETA2 0xeb004136
 #define CHIP_ID_ESP32_S3_BETA3 0x9
 #define CHIP_ID_ESP32_C6_BETA 0x0da1806f
+#define CHIP_ID_ESP32_C6 0x2ce0806f
   const char *name;  // Chpi name, e.g. "ESP32-S2"
   uint32_t bla;      // Bootloader flash offset
+  uint16_t image_chip_id;   // Extended header chip-id field
+  bool allow_header_patch;  // Safe to patch flash params in bootloader header
 };
 
 struct ctx {
@@ -97,15 +100,16 @@ struct ctx {
 };
 
 static struct chip s_known_chips[] = {
-    {0, "Unknown", 0},
-    {CHIP_ID_ESP8266, "ESP8266", 0},
-    {CHIP_ID_ESP32, "ESP32", 4096},
-    {CHIP_ID_ESP32_C3_ECO_1_2, "ESP32-C3-ECO2", 0},
-    {CHIP_ID_ESP32_C3_ECO3, "ESP32-C3-ECO3", 0},
-    {CHIP_ID_ESP32_S2, "ESP32-S2", 4096},
-    {CHIP_ID_ESP32_S3_BETA2, "ESP32-S3-BETA2", 0},
-    {CHIP_ID_ESP32_S3_BETA3, "ESP32-S3-BETA3", 0},
-    {CHIP_ID_ESP32_C6_BETA, "ESP32-C6-BETA", 0},
+    {0, "Unknown", 0, 0, false},
+    {CHIP_ID_ESP8266, "ESP8266", 0, 0, true},
+    {CHIP_ID_ESP32, "ESP32", 4096, 0, true},
+    {CHIP_ID_ESP32_C3_ECO_1_2, "ESP32-C3-ECO2", 0, 5, true},
+    {CHIP_ID_ESP32_C3_ECO3, "ESP32-C3-ECO3", 0, 5, true},
+    {CHIP_ID_ESP32_S2, "ESP32-S2", 4096, 2, true},
+    {CHIP_ID_ESP32_S3_BETA2, "ESP32-S3-BETA2", 0, 9, true},
+    {CHIP_ID_ESP32_S3_BETA3, "ESP32-S3-BETA3", 0, 9, true},
+    {CHIP_ID_ESP32_C6_BETA, "ESP32-C6-BETA", 0, 7, false},
+    {CHIP_ID_ESP32_C6, "ESP32-C6", 0, 7, false},
 };
 
 static int s_signo;
@@ -778,76 +782,87 @@ static int has_suffix(const char *word, const char *suffix) {
          strcasecmp(&word[word_len - suffix_len], suffix) == 0;
 }
 
+static bool image_has_appended_hash(const uint8_t *img, size_t size) {
+  (void) size;
+  /* Extended header starts at byte 8, hash-appended flag is byte 15 of that
+   * header => absolute file offset 23.
+   */
+  return size >= 24 && img[23] == 1;
+}
+
 static void flashbin(struct ctx *ctx, uint16_t flash_params,
                      uint32_t flash_offset, const char *path) {
   FILE *fp = fopen(path, "rb");
-  int i, n, size, seq = 0;
+  int n, size, seq = 0;
   uint32_t block_size = 4096, hs = 16, encrypted = 0, cs, tmp;
-  uint8_t buf[16 + 4096];  // First 16 bytes are for serial cmd
+  uint8_t buf[16 + 4096];
 
   if (fp == NULL) fail("Cannot open %s: %s\n", path, strerror(errno));
   fseek(fp, 0, SEEK_END);
   size = ftell(fp);
   rewind(fp);
 
-  memset(buf, 0, hs);  // Clear them
+  memset(buf, 0, hs);
 
-  printf("Erasing %d bytes @ %#x", size, flash_offset);
+  printf("Erasing %d bytes @ %#x\n", size, flash_offset);
   fflush(stdout);
 
   {
     uint32_t num_blocks = (size + block_size - 1) / block_size;
     uint32_t d1[] = {size, num_blocks, block_size, flash_offset, encrypted};
     uint16_t d1size = sizeof(d1) - 4;
-    // Flash begin. S2, S3, C3 chips have an extra 5th parameter.
+
     if (ctx->chip.id == CHIP_ID_ESP32_S2 ||
         ctx->chip.id == CHIP_ID_ESP32_S3_BETA2 ||
         ctx->chip.id == CHIP_ID_ESP32_S3_BETA3 ||
         ctx->chip.id == CHIP_ID_ESP32_C6_BETA ||
+        ctx->chip.id == CHIP_ID_ESP32_C6 ||
         ctx->chip.id == CHIP_ID_ESP32_C3_ECO_1_2 ||
         ctx->chip.id == CHIP_ID_ESP32_C3_ECO3)
       d1size += 4;
-    if (cmd(ctx, 2, d1, d1size, 0, 15000)) fail("\nerase failed\n");
+
+    if (cmd(ctx, 2, d1, d1size, 0, 15000)) fail("erase failed\n");
   }
 
-  // Read from file into a buffer, but skip initial 16 bytes
   while ((n = fread(buf + hs, 1, block_size, fp)) > 0) {
     int oft = ftell(fp);
-    for (i = 0; i < 100; i++) putchar('\b');
-    printf("Writing %s, %d/%d bytes @ 0x%x (%d%%)", path, n, size,
-           flash_offset + oft - n, oft * 100 / size);
+
+    printf("\rWriting %s, %d/%d bytes @ 0x%x (%d%%)      ",
+           path, oft, size, flash_offset + oft - n, oft * 100 / size);
     fflush(stdout);
 
-    // Embed flash params into a bootloader image
     if (seq == 0 && flash_offset == ctx->chip.bla) {
-      if (flash_params != 0) {
+      bool can_patch = ctx->chip.allow_header_patch &&
+                       !image_has_appended_hash(buf + hs, (size_t) n);
+
+      if (flash_params != 0 && can_patch) {
         buf[hs + 2] = (uint8_t) ((flash_params >> 8) & 255);
         buf[hs + 3] = (uint8_t) (flash_params & 255);
       }
-      // Set chip type in the extended header at offset 4.
-      // Common header is 8, plus extended header offset 4 = 12
-      if (ctx->chip.id == CHIP_ID_ESP32_C3_ECO3) buf[hs + 12] = 5;
-      if (ctx->chip.id == CHIP_ID_ESP32_C3_ECO_1_2) buf[hs + 12] = 5;
-      if (ctx->chip.id == CHIP_ID_ESP32_S2) {
+
+      if (ctx->chip.image_chip_id && can_patch) {
+        buf[hs + 12] = (uint8_t) (ctx->chip.image_chip_id & 0xff);
+        buf[hs + 13] = (uint8_t) ((ctx->chip.image_chip_id >> 8) & 0xff);
+      }
+
+      if (ctx->chip.id == CHIP_ID_ESP32_S2 && can_patch) {
         buf[hs + 8] = 0;
         buf[hs + 12] = 2;
+        buf[hs + 13] = 0;
       }
     }
 
-    // Align buffer to block_size and pad with 0xff
-    // memset(buf + hs + n, 255, sizeof(buf) - hs - n);
-    // n = ALIGN(n, block_size);
-
-    // Flash write
-    tmp = n, memcpy(&buf[0], &tmp, 4);      // Set buffer size
-    tmp = seq++, memcpy(&buf[4], &tmp, 4);  // Set sequence number
+    tmp = n;
+    memcpy(&buf[0], &tmp, 4);
+    tmp = seq++;
+    memcpy(&buf[4], &tmp, 4);
     cs = checksum(buf + hs, n);
+
     if (cmd(ctx, 3, buf, (uint16_t) (hs + n), cs, 1500))
       fail("flash_data failed\n");
   }
 
-  for (i = 0; i < 100; i++) printf("\b \b");
-  printf("Written %s, %d bytes @ %#x\n", path, size, flash_offset);
+  printf("\nWritten %s, %d bytes @ %#x\n", path, size, flash_offset);
   fclose(fp);
 }
 
@@ -877,7 +892,7 @@ static void flash(struct ctx *ctx, const char **args) {
 
     // Load first word from the bootloader - flash params are encoded there,
     // in the last 2 bytes, see README.md in the repo root
-    if (ctx->fpar == NULL) {
+    if (ctx->fpar == NULL && ctx->chip.allow_header_patch) {
       uint32_t d5[] = {ctx->chip.bla, 16};
       if (cmd(ctx, 14, d5, sizeof(d5), 0, 2000) != 0) {
         printf("Error: can't read bootloader @ addr %#x\n", ctx->chip.bla);
