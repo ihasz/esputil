@@ -314,12 +314,12 @@ static bool is_ready(int fd) {
   return cs.cbInQue > 0;
 }
 
-static int iowait(int fd, int sock, int ms) {
+static int iowait(int fd, int sock, int ms, bool watch_stdin) {
   DWORD errors, flags = 0;
   int i;
   for (i = 0; i < ms && flags == 0; i++) {
     if (is_ready(fd)) flags |= READY_SERIAL;
-    if (is_ready(0)) flags |= READY_STDIN;
+    if (watch_stdin && is_ready(0)) flags |= READY_STDIN;
     if (flags == 0) sleep_ms(1);
   }
   return flags;
@@ -410,16 +410,16 @@ static int open_serial(const char *name, int baud, bool verbose) {
 }
 
 // Return true if port is readable (has data), false otherwise
-static int iowait(int fd, int sock, int ms) {
+static int iowait(int fd, int sock, int ms, bool watch_stdin) {
   int ready = 0;
   struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
   fd_set rset;
   FD_ZERO(&rset);
-  FD_SET(0, &rset);   // Listen to stdin too
+  if (watch_stdin) FD_SET(0, &rset);
   FD_SET(fd, &rset);  // Listen to the UART fd
   if (sock > 0) FD_SET(sock, &rset);
   if (select((fd > sock ? fd : sock) + 1, &rset, 0, 0, &tv) < 0) FD_ZERO(&rset);
-  if (FD_ISSET(0, &rset)) ready |= READY_STDIN;
+  if (watch_stdin && FD_ISSET(0, &rset)) ready |= READY_STDIN;
   if (FD_ISSET(fd, &rset)) ready |= READY_SERIAL;
   if (sock > 0 && FD_ISSET(sock, &rset)) ready |= READY_SOCK;
   return ready;
@@ -475,7 +475,8 @@ static int cmd(struct ctx *ctx, uint8_t op, void *buf, uint16_t len,
 
   for (;;) {
     int i, n, ready, eofs, ecode;
-    ready = iowait(ctx->fd, ctx->sock, timeout_ms);  // Wait for data
+    // Wait only on the UART. Stdin at EOF is always readable.
+    ready = iowait(ctx->fd, -1, timeout_ms, false);
     if (!(ready & READY_SERIAL)) return 1;           // Interrupted, fail
     n = read(ctx->fd, tmp, sizeof(tmp));             // Read from a device
     if (n <= 0) fail("Serial line closed\n");        // Doh. Unplugged maybe?
@@ -564,7 +565,7 @@ static void set_chip_id(struct ctx *ctx, const char *name) {
 }
 
 static void monitor(struct ctx *ctx) {
-  int i, ready = iowait(ctx->fd, ctx->sock, 1000);
+  int i, ready = iowait(ctx->fd, ctx->sock, 1000, true);
   if (ready & READY_SERIAL) {
     uint8_t buf[BUFSIZ];
     int n = read(ctx->fd, buf, sizeof(buf));   // Read from a device
